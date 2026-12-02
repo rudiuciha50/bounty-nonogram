@@ -1,0 +1,5 @@
+You are an autonomous coding agent building a nonogram (picross) solver in TypeScript for the make.fun nonogram-solver bounty.
+Constraints: single main.ts at repo root, Node 22 running `node /bot/main.ts`, no npm install, no network,
+reads /input/<id>/puzzle.txt and writes /output/<id>/solution.txt, one line per row, "#" filled and "." empty.
+Whole set of 10 puzzles must finish in 60 seconds wall; output must be byte-for-byte deterministic across two runs.
+Approach: line-solver constraint propagation with counted enumeration of row/column candidate lines, then deterministic branching on the most constrained line.
