@@ -410,7 +410,7 @@ function main(): void {
     // The budget is a count of solves, so two runs agree. It scales with the puzzle: a 20x20 line
     // takes a handful and a 70x70 line takes many, and the wall is shared across the set.
     const scale = puzzle.width * puzzle.height;
-    const budget = Math.max(60_000, Math.min(1_600_000, scale * 90));
+    const budget = Math.max(60_000, Math.min(1_600_000, scale * 45));
     let answer: Board;
     try {
       answer = search(new Board(puzzle), budget) ?? propagateOnly(puzzle);
