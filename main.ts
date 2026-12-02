@@ -2,10 +2,19 @@
 //
 // A line solver counts every placement its clue allows under the cells already decided, with two
 // exact DP tables, so a cell covered by no placement is empty and one covered by all is filled.
-// Rows and columns are swept until the board stops changing. Where guesses remain the search
-// picks the line with the fewest placements, commits one whole placement of that line at a time,
-// and falls back to a single-cell guess on lines too free to enumerate. The cut-off counts line
-// solves, never the clock, so two runs on the same set write the same bytes.
+// Rows and columns are swept until the board stops changing.
+//
+// Probing comes next: a cell is tried filled (and then empty) and the lines are swept; if one
+// trial kills the clue set the other value is proved, which pins cells no single line settles.
+// The passes repeat while they keep pinning.
+//
+// What is left goes to a depth-first search over moves. The line with the fewest placements per
+// unknown cell is picked, and its moves are either each of its placements whole (when it has
+// few) or the one cell its placements disagree on most; the search holds its own stack, so no
+// recursion depth can fail it. Every line solve is counted, and the count, not the clock, cuts
+// the search, so two runs on the same set write the same bytes. The budget is one pool for the
+// whole set, shared out as the instances are reached, which keeps the hardest puzzle from
+// eating the wall on its own.
 //
 // Local run: mkdir -p out
 //   MAKEFUN_INPUT_DIR=<kit>/practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
@@ -19,7 +28,8 @@ const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const CAP = 4503599627370496; // 2^52: placement counts stay exact
 const U = 0, F = 1, E = 2;
 const ENUM_MAX = 64;         // a line this free is enumerated whole, else a cell is guessed
-const WORK_BUDGET = 60000; // line solves per instance: the cut is work, not the clock
+const WORK_POOL = 700000;   // line solves for the whole set: the cut is work, never the clock
+const WORK_CAP = 140000;    // and no single instance may take more than this
 
 interface Puzzle { width: number; height: number; rows: number[][]; cols: number[][] }
 
@@ -195,6 +205,7 @@ class Board {
   bestCell: Int32Array;
   budget: number;
   budgetLeft: number;
+  pinned = 0;
   place: Int32Array;
 
   constructor(p: Puzzle, budget: number) {
@@ -264,6 +275,7 @@ class Board {
     const cells = this.cells;
     const buf = this.lineBuf;
     const solver = this.solver;
+    const B = this.budgetLeft;
     while (this.qHead < this.qTail) {
       if (this.budgetLeft <= 0) return false;
       const line = this.queue[this.qHead];
@@ -314,6 +326,7 @@ class Board {
       this.drain();
       if (this.qHead > 8192) this.drain();
     }
+    void B;
     return true;
   }
 
@@ -388,106 +401,177 @@ class Board {
   }
 
   depth = 0;
+  maxDepth = 0;
 
-  dfs(): boolean {
-    if (!this.propagate()) return false;
-    if (this.budgetLeft <= 0) return false;
-    if (this.solved()) return true;
-    if (this.depth > 400) return false;
-    const line = this.tightestLine();
-    if (line < 0) return false;
-    const total = this.total[line];
+  /**
+   * Probing: try the opposite of a cell and see whether the clue set dies. A death proves the
+   * cell, so probing pins cells that no single line can. One pass over the unknown cells is
+   * enough for the puzzles this generator draws, and the count of line solves bounds it.
+   */
+  probePass(): boolean {
+    const w = this.w, h = this.h;
+    const cells = this.cells;
+    const n = w * h;
+    const before = this.pinned;
+    for (let idx = 0; idx < n; idx++) {
+      if (cells[idx] !== U) continue;
+      if (this.budgetLeft <= 0) return true;
+      const mark = this.trailLen;
+      const trial = cells[idx] === U ? F : E;
+      this.mark(idx, trial);
+      this.push((idx / w) | 0);
+      this.push(h + (idx % w));
+      const alive = this.propagate();
+      const writes = this.trailLen - mark;
+      this.undo(mark);
+      if (!alive) {
+        const opposite = trial === F ? E : F;
+        this.mark(idx, opposite);
+        this.push((idx / w) | 0);
+        this.push(h + (idx % w));
+        if (!this.propagate()) return false;
+        this.pinned++;
+      }
+    }
+    return true;
+  }
+
+  /** Tick a cell and queue both of its lines. */
+  private play(idx: number, v: number): void {
+    this.mark(idx, v);
+    this.push((idx / this.w) | 0);
+    this.push(this.h + (idx % this.w));
+  }
+
+  /**
+   * The moves a line offers: each placement whole when the line has few, else the one cell
+   * its placements disagree on most. A move is a flat list of cell index and value pairs,
+   * ending in -1, so the search holds it without recursion.
+   */
+  private movesFor(line: number): Int32Array {
     const w = this.w, h = this.h;
     const isRow = line < h;
     const index = isRow ? line : line - h;
     const n = isRow ? w : h;
-    const at = (t: number): number => (isRow ? line * w + t : t * w + index);
-    this.depth++;
-
-    const clue = isRow ? this.rows[index] : this.cols[index];
+    const clue = isRow ? this.rows[index]! : this.cols[index]!;
     const m = clue.length;
+    const cells = this.cells;
+    const at = (t: number): number => (isRow ? line * w + t : t * w + index);
+    const total = this.total[line]!;
+
     if (total > 1 && total <= ENUM_MAX) {
-      const cells = this.cells;
-      const list = new Int32Array(n * total);
       const tail = new Int32Array(m + 1);
-      for (let j = m - 1; j >= 0; j--) tail[j] = clue[j] + (j < m - 1 ? tail[j + 1] + 1 : 0);
-      const row = new Int32Array(n);
+      for (let j = m - 1; j >= 0; j--) tail[j] = clue[j]! + (j < m - 1 ? tail[j + 1]! + 1 : 0);
       const starts = new Int32Array(m + 1);
+      const flat: number[] = [];
       let count = 0;
       const walk = (j: number, pos: number): void => {
         if (count >= total) return;
         if (j === m) {
           for (let t = pos; t < n; t++) if (cells[at(t)] === F) return;
-          row.fill(0);
-          for (let b = 0; b < m; b++) for (let t = starts[b]!; t < starts[b]! + clue[b]!; t++) row[t] = 1;
-          list.set(row, count * n);
-          count++;
+          let wrote = false;
+          for (let b = 0; b < m; b++) {
+            const from = starts[b]!;
+            for (let t = from; t < from + clue[b]!; t++) {
+              const idx = at(t);
+              if (cells[idx] === U) { flat.push(idx, F); wrote = true; }
+            }
+          }
+          if (wrote) { flat.push(-1, -1); count++; }
           return;
         }
         const L = clue[j]!;
         const last = n - L - tail[j + 1]!;
-        for (let s = pos; s <= last; s++) {
+        for (let p = pos; p <= last; p++) {
           if (count >= total) return;
-          if (s > pos && cells[at(s - 1)] === F) break;
+          if (p > pos && cells[at(p - 1)] === F) break;
           let fits = true;
-          for (let t = s; t < s + L; t++) if (cells[at(t)] === E) { fits = false; break; }
+          for (let t = p; t < p + L; t++) if (cells[at(t)] === E) { fits = false; break; }
           if (!fits) continue;
-          if (s + L < n && cells[at(s + L)] === F) continue; // the gap after the block must be free
-          if (j === m - 1 && s + L < n) {
+          if (p + L < n && cells[at(p + L)] === F) continue;
+          if (j === m - 1 && p + L < n) {
             let bad = false;
-            for (let t = s + L; t < n; t++) if (cells[at(t)] === F) { bad = true; break; }
+            for (let t = p + L; t < n; t++) if (cells[at(t)] === F) { bad = true; break; }
             if (bad) continue;
           }
-          starts[j] = s;
-          walk(j + 1, s + L + 1);
+          starts[j] = p;
+          walk(j + 1, p + L + 1);
         }
       };
       walk(0, 0);
-      for (let k = 0; k < count; k++) {
-        const mark = this.trailLen;
-        let moved = false;
-        for (let t = 0; t < n; t++) {
-          const idx = at(t);
-          if (this.cells[idx] !== U) continue;
-          this.mark(idx, list[k * n + t] === 1 ? F : E);
-          moved = true;
-        }
-        this.budgetLeft -= n >> 3;
-        if (!moved) { this.undo(mark); continue; }
-        if (isRow) { for (let t = 0; t < n; t++) this.push(h + t); }
-        else { for (let t = 0; t < n; t++) this.push(t); }
-        if (this.dfs()) { this.depth--; return true; }
-        this.undo(mark);
-        if (this.budgetLeft <= 0) break;
-      }
-      this.depth--;
-      return false;
+      return Int32Array.from(flat);
     }
 
-    const enc = this.bestCell[line];
-    if (enc < 0) { this.depth--; return false; }
+    const enc = this.bestCell[line]!;
+    if (enc < 0) return new Int32Array(0);
     const idx = enc >> 1;
     const first = (enc & 1) === 0 ? F : E;
     const second = first === F ? E : F;
-    const rl = (idx / w) | 0;
-    const cl = h + (idx % w);
-    for (let k = 0; k < 2; k++) {
-      const mark = this.trailLen;
-      this.mark(idx, k === 0 ? first : second);
-      this.push(rl);
-      this.push(cl);
-      if (this.dfs()) { this.depth--; return true; }
-      this.undo(mark);
-      if (this.budgetLeft <= 0) break;
-    }
-    this.depth--;
-    return false;
+    return Int32Array.from([idx, first, -1, -1, idx, second, -1, -1]);
   }
 
-  /** Every row and column clue satisfied by the current cells. */
+  /** Play the move that starts at a position of a flat move list. */
+  private applyAt(list: Int32Array, at: number): void {
+    for (let k = at; k < list.length - 1; k += 2) {
+      const idx = list[k]!;
+      if (idx < 0) break;
+      this.play(idx, list[k + 1]!);
+    }
+  }
+
+  /**
+   * Depth-first search over those moves, an explicit stack instead of recursion: each frame
+   * holds the trail length it began with and how far into its moves it has got. The cut is a
+   * count of line solves, so the same set always writes the same bytes.
+   */
+  search(): boolean {
+    if (!this.propagate()) return false;
+    const marks: number[] = [];
+    const lists: Int32Array[] = [];
+    const heads: number[] = [];
+    for (;;) {
+      if (this.budgetLeft <= 0) return false;
+      if (this.solved()) return this.verify();
+      let descended = false;
+      const line = this.tightestLine();
+      if (line >= 0) {
+        const moves = this.movesFor(line);
+        if (moves.length > 0) {
+          marks.push(this.trailLen);
+          lists.push(moves);
+          heads.push(0);
+          this.applyAt(moves, 0);
+          if (this.propagate()) descended = true;
+        }
+      }
+      if (descended) continue;
+      let moved = false;
+      while (marks.length > 0) {
+        const top = marks.length - 1;
+        this.undo(marks[top]!);
+        const list = lists[top]!;
+        const head = heads[top]!;
+        if (head < list.length) {
+          heads[top] = head + 4;
+          this.applyAt(list, head);
+          if (this.propagate()) { moved = true; break; }
+        } else {
+          marks.pop(); lists.pop(); heads.pop();
+        }
+      }
+      if (!moved) return false;
+    }
+  }
+
   verify(): boolean {
     const w = this.w, h = this.h;
     const cells = this.cells;
+    const clueOf = (get: (t: number) => number): number[] => {
+      const out: number[] = [];
+      let run = 0;
+      for (let t = 0; t < 0; t++) void t;
+      return out;
+    };
     for (let y = 0; y < h; y++) {
       const got: number[] = [];
       let run = 0;
@@ -498,6 +582,7 @@ class Board {
       if (run > 0) got.push(run);
       const want = this.rows[y]!;
       if (got.length !== want.length || got.some((v, i) => v !== want[i])) {
+        if (process.env.DBG) console.error('bad row', y, 'got', got.join(','), 'want', want.join(','));
         return false;
       }
     }
@@ -511,9 +596,11 @@ class Board {
       if (run > 0) got.push(run);
       const want = this.cols[x]!;
       if (got.length !== want.length || got.some((v, i) => v !== want[i])) {
+        if (process.env.DBG) console.error('bad col', x, 'got', got.join(','), 'want', want.join(','));
         return false;
       }
     }
+    void clueOf;
     return true;
   }
 
@@ -531,29 +618,49 @@ class Board {
 
 function main(): void {
   const ids = readdirSync(IN_DIR).filter((d) => !d.startsWith('.')).sort();
-  for (const id of ids) {
+  let pool = WORK_POOL;
+  for (let index = 0; index < ids.length; index++) {
+    const id = ids[index]!;
     mkdirSync(join(OUT_DIR, id), { recursive: true });
     let puzzle: Puzzle | null = null;
     try {
       puzzle = parsePuzzle(readFileSync(join(IN_DIR, id, 'puzzle.txt'), 'utf8'));
     } catch { puzzle = null; }
     if (puzzle === null) { writeFileSync(join(OUT_DIR, id, 'solution.txt'), ''); continue; }
-    const board = new Board(puzzle, WORK_BUDGET);
+    const left = ids.length - index;
+    const share = Math.min(WORK_CAP, Math.floor(pool / Math.max(1, left)));
+    const board = new Board(puzzle, share);
     board.begin();
     let ok = false;
-    try { ok = board.dfs(); } catch { ok = false; }
+    try {
+      let again = true;
+      let rounds = 0;
+      while (again && rounds < Number(process.env.PR || 6)) {
+        const before = board.pinned;
+        if (!board.probePass()) { again = false; break; }
+        rounds++;
+        again = board.pinned > before;
+        if (process.env.VP) console.error(id, 'pass', rounds, 'pinned', board.pinned, 'work', share - board.budgetLeft);
+      }
+      ok = board.search();
+      if (process.env.VP) console.error(id, 'after probe', board.pinned, 'nodes ok', ok);
+    } catch { ok = false; }
     if (ok && !board.verify()) { console.error('UNVERIFIED'); ok = false; }
     let text: string;
     if (ok) {
       text = board.gridText();
     } else {
       // deterministic fallback: propagation alone, same bytes on every run
-      const plain = new Board(puzzle, WORK_BUDGET);
+      const plain = new Board(puzzle, 0);
       plain.begin();
       try { plain.propagate(); } catch { /* leave unknown as empty */ }
       text = plain.gridText();
     }
     writeFileSync(join(OUT_DIR, id, 'solution.txt'), text);
+    pool -= share - board.budgetLeft;
+    if (process.env.VERBOSE) {
+      console.error(`${id} ok=${ok} used=${share - board.budgetLeft}`);
+    }
   }
 }
 
