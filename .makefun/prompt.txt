@@ -1,0 +1,5 @@
+Build the best nonogram solver, 2 December 2026.
+
+Each instance under /input/<id>/puzzle.txt gives a width and a height, then the block lengths of every
+row top to bottom, then of every column left to right. Write a grid to /output/<id>/solution.txt that
+satisfies every clue: '#' filled and '.' empty, one line per row.
